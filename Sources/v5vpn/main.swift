@@ -36,7 +36,7 @@ func usage() {
       --host <ip>        门户地址（留空则用 profile 中的地址）
       --port <port>      门户端口（默认 \(PortalConstants.defaultPort)）
       --user <name>      用户名（留空则用 profile 中的账号）
-      --password <pwd>   密码（不推荐；默认从 Keychain/交互读取）
+      --password <pwd>   密码（不推荐；默认从本地凭据/交互读取）
       --sms-code <code>  短信验证码（非交互模式）
       --timeout <sec>    门户请求超时（默认 60）
       --strict-tls       严格校验门户证书（默认接受自签名证书）
@@ -65,6 +65,8 @@ func parseOptions(_ args: [String]) -> Options {
         case "--profile": o.profilePath = next()
         case "--mode": o.webMode = next() ?? o.webMode
         case "--verbose", "-v": o.verbose = true
+        case "--daemon": o.daemon = true
+        case "--daemon-child": o.daemon = true; o.daemonChild = true
         default:
             if a.hasPrefix("--host=") { o.host = String(a.dropFirst(7)) }
             else if a.hasPrefix("--port=") { o.port = Int(a.dropFirst(7)) ?? o.port }
@@ -127,7 +129,7 @@ func commandLogin(_ options: Options) -> Int32 {
     do {
         var password = o.password
         if password == nil {
-            password = Keychain.load(user: o.user, host: o.host, port: o.port)
+            password = CredentialStore.password(user: o.user, host: o.host, port: o.port)
         }
         if password == nil {
             password = askPassword()
@@ -180,7 +182,7 @@ func commandLogin(_ options: Options) -> Int32 {
                                                portalPort: o.port, username: o.user)
         let path = o.profilePath ?? ProfileStore.defaultProfileURL.path
         try ProfileStore.save(profile, to: URL(fileURLWithPath: path))
-        _ = Keychain.save(password: pwd, user: o.user, host: o.host, port: o.port)
+        _ = CredentialStore.save(username: o.user, host: o.host, port: o.port, password: pwd)
 
         print("")
         print("登录成功，配置已保存: \(path)")
@@ -224,7 +226,7 @@ func commandAuthCheck(_ options: Options) -> Int32 {
     let o = resolvePortalOptions(options)
     guard requirePortal(o) else { return 2 }
     do {
-        var password = o.password ?? Keychain.load(user: o.user, host: o.host, port: o.port)
+        var password = o.password ?? CredentialStore.password(user: o.user, host: o.host, port: o.port)
         if password == nil { password = askPassword() }
         guard let pwd = password else { print("错误: 未提供密码"); return 2 }
         let client = PortalClient(host: o.host, port: o.port, timeout: o.timeout,
@@ -290,7 +292,7 @@ func commandIKETest(_ o: Options) -> Int32 {
 func commandWebAuthCheck(_ options: Options) -> Int32 {
     let o = resolvePortalOptions(options)
     guard requirePortal(o) else { return 2 }
-    var password = o.password ?? Keychain.load(user: o.user, host: o.host, port: o.port)
+    var password = o.password ?? CredentialStore.password(user: o.user, host: o.host, port: o.port)
     if password == nil { password = askPassword() }
     guard let pwd = password, !pwd.isEmpty else {
         print("错误: 未提供密码")
@@ -336,6 +338,70 @@ func commandWebAuthCheck(_ options: Options) -> Int32 {
     return rc
 }
 
+// MARK: - privileged helper
+
+let helperDirPath = "/Library/PrivilegedHelperTools"
+let installedCLIPath = helperDirPath + "/v5vpn"
+let installedHelperPath = helperDirPath + "/com.v5vpn.helper"
+
+func copyExecutable(_ src: String, to dst: String, mode: Int) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(atPath: helperDirPath, withIntermediateDirectories: true)
+    if fm.fileExists(atPath: dst) { try fm.removeItem(atPath: dst) }
+    try fm.copyItem(atPath: src, toPath: dst)
+    // 先改属主：chown 会清掉 setuid/setgid 位，所以 chmod 必须放在最后单独做。
+    try fm.setAttributes([
+        .ownerAccountID: 0,
+        .groupOwnerAccountID: 0,
+    ], ofItemAtPath: dst)
+    guard chmod(dst, mode_t(mode)) == 0 else {
+        throw NSError(domain: "V5VPN", code: Int(errno),
+                      userInfo: [NSLocalizedDescriptionKey: "chmod 失败: \(String(cString: strerror(errno)))"])
+    }
+}
+
+func commandInstallHelper() -> Int32 {
+    guard UserEnv.isRoot else {
+        print("错误: 安装辅助工具需要 root 权限")
+        return 2
+    }
+    let cli = currentExecutablePath()
+    let helperSrc = URL(fileURLWithPath: cli)
+        .deletingLastPathComponent().appendingPathComponent("v5vpn-helper").path
+    guard FileManager.default.isExecutableFile(atPath: helperSrc) else {
+        print("错误: 找不到 v5vpn-helper（\(helperSrc)）")
+        return 1
+    }
+    do {
+        try copyExecutable(cli, to: installedCLIPath, mode: 0o755)
+        try copyExecutable(helperSrc, to: installedHelperPath, mode: 0o4755)
+        let attrs = try FileManager.default.attributesOfItem(atPath: installedHelperPath)
+        let mode = (attrs[.posixPermissions] as? Int) ?? 0
+        let owner = (attrs[.ownerAccountID] as? Int) ?? -1
+        guard owner == 0, (mode & 0o4000) != 0 else {
+            print("安装失败: helper 的 setuid 未生效 (mode=\(String(mode, radix: 8)), uid=\(owner))")
+            return 1
+        }
+        print("辅助工具已安装，之后连接不再需要管理员密码")
+        return 0
+    } catch {
+        print("安装失败: \(error)")
+        return 1
+    }
+}
+
+func commandUninstallHelper() -> Int32 {
+    guard UserEnv.isRoot else {
+        print("错误: 卸载辅助工具需要 root 权限")
+        return 2
+    }
+    try? FileManager.default.removeItem(atPath: installedHelperPath)
+    try? FileManager.default.removeItem(atPath: installedCLIPath)
+    TunnelControl.requestStop()
+    print("辅助工具已卸载")
+    return 0
+}
+
 // MARK: - up
 
 /// 通过 launchd 提交守护进程（独立 coalition，App 退出/崩溃也不会被连带杀死）。
@@ -345,31 +411,68 @@ func currentExecutablePath() -> String {
     return URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
 }
 
-func submitDaemon(profilePath: String, verbose: Bool) throws -> Bool {
-    let exe = currentExecutablePath()
-    // 清掉可能残留的同名 job（此时已确认没有活动隧道）
-    let rm = Process()
-    rm.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-    rm.arguments = ["remove", "com.v5vpn.tunnel"]
-    rm.standardOutput = Pipe(); rm.standardError = Pipe()
-    try? rm.run(); rm.waitUntilExit()
-
+func launchctl(_ args: [String]) -> Int32 {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-    var args = ["submit", "-l", "com.v5vpn.tunnel",
-                "-o", "/dev/null", "-e", "/dev/null",
-                "--", exe, "up", "--daemon-child", "--profile", profilePath]
-    if verbose { args.append("--verbose") }
     p.arguments = args
     p.standardOutput = Pipe()
     p.standardError = Pipe()
     do {
         try p.run()
         p.waitUntilExit()
-        return p.terminationStatus == 0
+        return p.terminationStatus
     } catch {
-        return false
+        return -1
     }
+}
+
+func xmlEscape(_ s: String) -> String {
+    s.replacingOccurrences(of: "&", with: "&amp;")
+        .replacingOccurrences(of: "<", with: "&lt;")
+        .replacingOccurrences(of: ">", with: "&gt;")
+}
+
+/// 用显式的 system 域 LaunchDaemon 启动守护进程。
+/// 不能用 `launchctl submit`：从用户会话里调用时它会落到用户域，守护进程以普通用户
+/// 身份运行，随后被 root 检查拒绝（exit 2）。
+func submitDaemon(profilePath: String, verbose: Bool) throws -> Bool {
+    let exe = currentExecutablePath()
+    let label = "com.v5vpn.tunnel"
+    let plistPath = "/Library/LaunchDaemons/\(label).plist"
+
+    var progArgs = [exe, "up", "--daemon-child", "--profile", profilePath]
+    if verbose { progArgs.append("--verbose") }
+    let argsXML = progArgs.map { "<string>\(xmlEscape($0))</string>" }.joined(separator: "\n        ")
+    let plist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>Label</key><string>\(label)</string>
+        <key>ProgramArguments</key>
+        <array>
+            \(argsXML)
+        </array>
+        <key>RunAtLoad</key><false/>
+        <key>KeepAlive</key><false/>
+        <key>ThrottleInterval</key><integer>1</integer>
+        <key>StandardOutPath</key><string>/dev/null</string>
+        <key>StandardErrorPath</key><string>/dev/null</string>
+    </dict>
+    </plist>
+    """
+    try plist.write(toFile: plistPath, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o644,
+                                           .ownerAccountID: 0,
+                                           .groupOwnerAccountID: 0],
+                                          ofItemAtPath: plistPath)
+
+    // 先卸载旧 job（忽略不存在），再显式 bootstrap 到 system 域并启动。
+    _ = launchctl(["bootout", "system/\(label)"])
+    let boot = launchctl(["bootstrap", "system", plistPath])
+    let kick = launchctl(["kickstart", "system/\(label)"])
+    Log.line("launchd: bootstrap=\(boot) kickstart=\(kick) plist=\(plistPath)")
+    return boot == 0 || kick == 0
 }
 
 func spawnDaemon(profilePath: String, verbose: Bool) throws {
@@ -938,6 +1041,8 @@ case "probe": exit(commandProbe(options))
 case "auth-check": exit(commandAuthCheck(options))
 case "web-auth-check": exit(commandWebAuthCheck(options))
 case "ike-test": exit(commandIKETest(options))
+case "install-helper": exit(commandInstallHelper())
+case "uninstall-helper": exit(commandUninstallHelper())
 case "esp-ping": exit(commandESPPing(options))
 case "import":
     guard let path = options.positionals.first else {

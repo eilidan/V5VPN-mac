@@ -11,6 +11,17 @@ public enum ConfigError: Error, CustomStringConvertible {
     }
 }
 
+public struct WebResource: Codable, Hashable, Identifiable {
+    public var name: String
+    public var url: String
+    public var id: String { url }
+
+    public init(name: String, url: String) {
+        self.name = name
+        self.url = url
+    }
+}
+
 public struct Profile: Codable {
     public var portalHost: String
     public var portalPort: Int
@@ -33,6 +44,8 @@ public struct Profile: Codable {
     public var sm1Magic: Bool
     public var createdAt: Int
     public var xmlSHA256: String
+    /// 门户首页的快捷资源（WEB_RESOURCE / 带 http_url 的 TCPUDP_RESOURCE）
+    public var webResources: [WebResource]?
 
     public var ikeEndpoint: String { "\(ikeHost):\(ikePort)" }
 }
@@ -194,6 +207,38 @@ public enum IntegrationXML {
                 .filter { isIPv4($0) }
         }
 
+        var allWeb: [(WebResource, Bool)] = []
+        if let list = root.firstDescendant("RESOURCE_LIST") {
+            for node in list.children {
+                if (node.attributes["status"] ?? "1") == "0" { continue }
+                let display = (node.attributes["display"] ?? "1") != "0"
+                let name = (node.attributes["name"] ?? "").trimmingCharacters(in: .whitespaces)
+                var url: String?
+                if node.name.caseInsensitiveCompare("WEB_RESOURCE") == .orderedSame {
+                    url = webURL(protocolName: node.attributes["protocol"] ?? "http",
+                                 addr: node.attributes["addr"] ?? "",
+                                 port: node.attributes["port"] ?? "",
+                                 path: decodeBase64(node.attributes["uri"] ?? ""))
+                } else if node.name.caseInsensitiveCompare("TCPUDP_RESOURCE") == .orderedSame {
+                    let raw = decodeBase64(node.attributes["http_url"] ?? "")
+                    if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
+                        url = raw
+                    } else if let ip = firstResourceIP(node),
+                              let proto = node.attributes["protocol"],
+                              proto == "http" || proto == "https",
+                              let port = node.attributes["port"]?.split(separator: ";").first,
+                              Int(port) != nil {
+                        url = "\(proto)://\(ip):\(port)"
+                    }
+                }
+                guard let u = url, !u.isEmpty, !name.isEmpty else { continue }
+                if allWeb.contains(where: { $0.0.url == u }) { continue }
+                allWeb.append((WebResource(name: name, url: u), display))
+            }
+        }
+        var webResources = allWeb.filter { $0.1 }.map { $0.0 }
+        if webResources.isEmpty { webResources = allWeb.map { $0.0 } }
+
         let profile = Profile(
             portalHost: portalHost,
             portalPort: portalPort,
@@ -215,7 +260,8 @@ public enum IntegrationXML {
             espLifetime: espLifetime,
             sm1Magic: sm1,
             createdAt: Int(Date().timeIntervalSince1970),
-            xmlSHA256: SHA256.hash(cleaned)
+            xmlSHA256: SHA256.hash(cleaned),
+            webResources: webResources
         )
         try validate(profile)
         return profile
@@ -225,6 +271,29 @@ public enum IntegrationXML {
         if let s = String(data: data, encoding: .utf8) { return s }
         let gb = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
         return String(data: data, encoding: String.Encoding(rawValue: gb))
+    }
+
+    private static func decodeBase64(_ s: String) -> String {
+        guard !s.isEmpty, let d = Data(base64Encoded: s) else { return "" }
+        return String(data: d, encoding: .utf8) ?? ""
+    }
+
+    private static func webURL(protocolName: String, addr: String, port: String,
+                               path: String) -> String? {
+        guard !addr.isEmpty else { return nil }
+        let proto = (protocolName == "https") ? "https" : "http"
+        let defaultPort = (proto == "https") ? "443" : "80"
+        let raw = port.split(separator: ";").first.map(String.init) ?? defaultPort
+        let p = raw.split(separator: "-").first.map(String.init) ?? defaultPort
+        let host = (p == defaultPort) ? addr : "\(addr):\(p)"
+        let suffix = path.isEmpty ? "/" : path
+        return "\(proto)://\(host)\(suffix.hasPrefix("/") ? suffix : "/" + suffix)"
+    }
+
+    private static func firstResourceIP(_ node: XMLNode) -> String? {
+        guard let ip = node.children("TCPUDP_IP").first?.attributes["addr"] else { return nil }
+        let first = ip.split(separator: "-").first.map(String.init) ?? ip
+        return isIPv4(first) ? first : nil
     }
 
     // MARK: - tolerant fallback for redacted/legacy XML
@@ -446,9 +515,12 @@ public enum ProfileStore {
 
 public enum SHA256 {
     public static func hash(_ string: String) -> String {
+        hash(Data(string.utf8))
+    }
+
+    public static func hash(_ data: Data) -> String {
         // CryptoKit isn't available on all SDKs in CLI builds; use CommonCrypto.
         var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
-        let data = Data(string.utf8)
         data.withUnsafeBytes { ptr in
             _ = CC_SHA256(ptr.baseAddress, CC_LONG(data.count), &digest)
         }

@@ -18,6 +18,11 @@ public enum UserEnv {
 
     public static var isRoot: Bool { geteuid() == 0 }
 
+    public static var consoleUID: uid_t {
+        var st = stat()
+        return stat("/dev/console", &st) == 0 ? st.st_uid : 0
+    }
+
     public static var statusPath: String { "/tmp/v5vpn.status.json" }
     public static var pidPath: String { "/tmp/v5vpn.pid" }
     public static var defaultLogPath: String {
@@ -50,7 +55,8 @@ public enum TunnelControl {
         guard stat(stopPath, &st) == 0 else { return false }
         var console = stat()
         let consoleUID: uid_t = stat("/dev/console", &console) == 0 ? console.st_uid : 0
-        if consoleUID != 0 && st.st_uid != consoleUID {
+        // 允许控制台用户；root（如卸载辅助工具时）也允许。
+        if consoleUID != 0 && st.st_uid != consoleUID && st.st_uid != 0 {
             try? FileManager.default.removeItem(atPath: stopPath)
             return false
         }

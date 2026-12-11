@@ -116,7 +116,16 @@ final class CryptoTests: XCTestCase {
             <SECURED-ROUTES name="组网段"><ROUTE addr="10.0.2.0/24" exclude=""/></SECURED-ROUTES>
             <SM1-MAGIC magic="0"/>
           </EXTENSIONS></TUNNEL>
-          </NC_RESOURCE></RESOURCE_LIST>
+          </NC_RESOURCE>
+          <WEB_RESOURCE name="官网" icon="web.gif" protocol="http" display="1"
+            addr="10.0.3.10" port="80" uri="Lw=="/>
+          <WEB_RESOURCE name="隐藏项" protocol="http" display="0"
+            addr="10.0.3.11" port="8080" uri=""/>
+          <TCPUDP_RESOURCE name="网络报销" protocol="http" display="1" port="8080"
+            http_url="aHR0cDovLzEwLjAuMy4xMjo4MDgw">
+            <TCPUDP_IP addr="10.0.3.12-10.0.3.12"/>
+          </TCPUDP_RESOURCE>
+          </RESOURCE_LIST>
           <DNS_INFO><DOMAIN_HOST dnssrv="114.114.114.114"/></DNS_INFO>
         </INTERGRATION_INFO>
         """
@@ -128,6 +137,9 @@ final class CryptoTests: XCTestCase {
         XCTAssertEqual(p.routes, ["10.0.1.15/32", "10.0.2.0/24"])
         XCTAssertEqual(p.addrRuleNames, ["组网段"])
         XCTAssertEqual(p.dns, ["114.114.114.114"])
+        XCTAssertEqual(p.webResources?.map { $0.name }, ["官网", "网络报销"])
+        XCTAssertEqual(p.webResources?.map { $0.url },
+                       ["http://10.0.3.10/", "http://10.0.3.12:8080"])
     }
 
     func testServiceOrderParsing() {

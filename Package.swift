@@ -25,6 +25,9 @@ let package = Package(
             dependencies: ["V5VPNCore"]
         ),
         .executableTarget(
+            name: "v5vpn-helper"
+        ),
+        .executableTarget(
             name: "V5VPNGui",
             dependencies: ["V5VPNCore"]
         ),

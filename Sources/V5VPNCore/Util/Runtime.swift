@@ -1,61 +1,4 @@
 import Foundation
-import Security
-
-public enum Keychain {
-    public static let service = "com.v5vpn.portal"
-
-    public static func account(user: String, host: String, port: Int) -> String {
-        "\(user)@\(host):\(port)"
-    }
-
-    @discardableResult
-    public static func save(password: String, user: String, host: String, port: Int) -> Bool {
-        let acct = account(user: user, host: host, port: port)
-        let data = Data(password.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: acct,
-        ]
-        let attrs: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        let status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
-        if status == errSecSuccess { return true }
-        if status == errSecItemNotFound {
-            var add = query
-            add.merge(attrs) { $1 }
-            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
-        }
-        return false
-    }
-
-    public static func load(user: String, host: String, port: Int) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account(user: user, host: host, port: port),
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let s = String(data: data, encoding: .utf8) else { return nil }
-        return s
-    }
-
-    @discardableResult
-    public static func delete(user: String, host: String, port: Int) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account(user: user, host: host, port: port),
-        ]
-        return SecItemDelete(query as CFDictionary) == errSecSuccess
-    }
-}
 
 public enum Log {
     private static let lock = NSLock()
@@ -118,6 +61,13 @@ public struct VPNStatus: Codable {
                                                    ofItemAtPath: UserEnv.statusPath)
         }
         try? String(pid).write(toFile: UserEnv.pidPath, atomically: true, encoding: .utf8)
+        // 守护进程以 root 运行：把状态文件交给控制台用户，便于用户态 down/重连清理。
+        if UserEnv.consoleUID != 0 {
+            try? FileManager.default.setAttributes([.ownerAccountID: UserEnv.consoleUID],
+                                                   ofItemAtPath: UserEnv.statusPath)
+            try? FileManager.default.setAttributes([.ownerAccountID: UserEnv.consoleUID],
+                                                   ofItemAtPath: UserEnv.pidPath)
+        }
     }
 
     public static func read() -> VPNStatus? {

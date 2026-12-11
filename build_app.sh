@@ -4,6 +4,7 @@ cd "$(dirname "$0")"
 
 echo "==> Building release binaries"
 swift build -c release --product v5vpn
+swift build -c release --product v5vpn-helper
 swift build -c release --product V5VPNGui
 
 APP="$PWD/V5VPN.app"
@@ -12,10 +13,11 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 
 cp ".build/release/V5VPNGui" "$APP/Contents/MacOS/V5VPN"
 cp ".build/release/v5vpn" "$APP/Contents/Helpers/v5vpn"
-chmod +x "$APP/Contents/MacOS/V5VPN" "$APP/Contents/Helpers/v5vpn"
+cp ".build/release/v5vpn-helper" "$APP/Contents/Helpers/v5vpn-helper"
+chmod +x "$APP/Contents/MacOS/V5VPN" "$APP/Contents/Helpers/v5vpn" "$APP/Contents/Helpers/v5vpn-helper"
 
 # 应用图标：从 Sources/ICON 生成 AppIcon.icns
-ICON_SRC="Sources/ICON/2x/V5VPNArtboard-1@2x.png"
+ICON_SRC="Sources/ICON/codicon_vm-connect.png"
 if [ -f "$ICON_SRC" ]; then
   ICONSET="$(mktemp -d)/AppIcon.iconset"
   mkdir -p "$ICONSET"

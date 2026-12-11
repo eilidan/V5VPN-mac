@@ -5,9 +5,26 @@ for its "network connect" (full tunnel) mode. Written from scratch in
 **Swift + SwiftUI + Darwin**, with no Python, no Wine, no Windows helper and no
 Network Extension entitlement.
 
-> 一个用原生 macOS 技术栈实现的 V5VPN / SecSSL 客户端。它复刻了 Windows 客户端
-> 的完整流程：HTTPS 门户登录 → 短信二次认证 → 下发集成配置 → IKEv1 主模式 →
-> Quick Mode / ESP → utun 全隧道 → 菜单栏常驻。
+> 一个用原生 macOS 技术栈实现的 V5VPN / SecSSL 客户端，覆盖完整接入流程：
+> HTTPS 门户登录 → 短信二次认证 → 下发集成配置 → IKEv1 主模式 → Quick Mode /
+> ESP → utun 全隧道 → 菜单栏常驻。
+
+---
+
+## 界面预览
+
+| 登录 | 设置 |
+|:---:|:---:|
+| ![登录](ScreenShots/01-login.png) | ![设置](ScreenShots/02-settings.png) |
+| 输入账号和密码；门户地址、端口收在「设置」里 | 首次连接前安装一次特权辅助工具 |
+
+| 短信验证 | 门户首页 |
+|:---:|:---:|
+| ![短信验证](ScreenShots/03-sms.png) | ![门户首页](ScreenShots/04-home.png) |
+| 登录后自动发送验证码，确认后直接建隧道 | 连接成功后的快捷入口，点击用默认浏览器打开 |
+
+使用流程：**登录 → 短信验证 → 自动建立隧道 → 在首页打开内网系统**。
+关闭窗口后 App 仍在菜单栏运行；「断开 VPN」只断隧道，「注销登录」才会清除会话。
 
 ---
 
@@ -33,7 +50,7 @@ Network Extension entitlement.
 - [9. 排障](#9-排障)
 - [10. 已知限制](#10-已知限制)
 - [11. 安全与隐私](#11-安全与隐私)
-- [12. 逆向与参考](#12-逆向与参考)
+- [12. 参考资料](#12-参考资料)
 - [13. 许可证](#13-许可证)
 
 ---
@@ -71,7 +88,12 @@ Network Extension entitlement.
 - `utun` 全隧道：自动加内网路由、设置 DNS、退出时完整还原
 - 断线自动重连（5 次退避）、每 180 秒刷新门户会话
 - 菜单栏常驻：关闭窗口不断线，不占程序坞；连接/断开/退出
-- 断开与退出不需要管理员密码（连接时需要一次，用于创建 utun/路由）
+- 门户首页快捷入口（从 `intergration.xml` 的 `WEB_RESOURCE` / `TCPUDP_RESOURCE` 提取）
+- 设置面板：门户地址/端口收纳在二级界面，带弹出动画
+- 登录后自动发短信、验证后自动建隧道；出错才显示日志窗口
+- 密码自动保存在本地（0600），不使用钥匙串，启动时无需再次输入电脑密码
+- 特权辅助工具：安装一次后连接 VPN 不再需要管理员密码
+- 断开与退出不需要管理员密码
 - 命令行工具 `v5vpn`：登录、连接、状态、协议自检、ESP 连通性探测
 
 ---
@@ -229,16 +251,18 @@ ESP 数据面也已经可用；该载荷主要影响细粒度策略。
 
 ```
 V5VPN.app (UIElement, 菜单栏)
-   │ 管理员授权一次
+   │ 首次安装：一次管理员授权
    ▼
-v5vpn up --daemon  ── launchctl submit ──▶  com.v5vpn.tunnel (root, 独立会话)
-                                               │
-                                               ├─ utun / 路由 / DNS
-                                               ├─ IKE + ESP
-                                               └─ /tmp/v5vpn.status.json
+com.v5vpn.helper (setuid root，窄接口)
+   │ 校验 profile 属主 → launchctl bootstrap system
+   ▼
+com.v5vpn.tunnel (LaunchDaemon, root)
+   ├─ utun / 路由 / DNS
+   ├─ IKE + ESP
+   └─ /tmp/v5vpn.status.json
 ```
 
-- 守护进程由 launchd 托管，**关闭窗口/重启 App 不会断开**；
+- 守护进程由 launchd（系统域 LaunchDaemon）托管，**关闭窗口/重启 App 不会断开**；
 - 停止：普通用户写 `/tmp/v5vpn.stop`（只接受 `/dev/console` 属主写入），
   守护进程轮询到后清理路由并退出；`v5vpn down` 也是走这条路，所以**不需要 sudo**；
 - 断线（网关 DELETE、socket 错误、保活失败）会自动重新握手，最多 5 次；
@@ -263,7 +287,7 @@ V5VPN-macOS/
 │   │   ├── IKE/IKESession.swift     # 主模式 / Quick Mode / 保活
 │   │   ├── ESP/ESPEngine.swift      # ESP 加解密
 │   │   ├── Net/                     # UTun / RouteManager
-│   │   └── Util/                    # Keychain / Log / 状态 / 停止控制
+│   │   └── Util/                    # 本地凭据 / 日志 / 状态 / 停止控制
 │   ├── v5vpn/main.swift             # 命令行入口
 │   └── V5VPNGui/V5VPNApp.swift      # SwiftUI + MenuBarExtra
 └── Tests/V5VPNCoreTests/            # AES / DH / 载荷 / XML 单元测试
@@ -294,13 +318,21 @@ open V5VPN.app
 
 ### 6.1 图形界面
 
-1. 打开 `V5VPN.app`；
-2. 填网关地址、端口、用户名、密码（首次使用时手填；之后会从已保存的 profile 自动回填）；
-3. 点“登录并获取配置”；如网关要求二次认证，会弹出短信验证码；
-4. 配置保存到 `~/Library/Application Support/V5VPN/profile.json`；
-5. 点“连接内网”，输入一次管理员密码；
-6. 连接成功后可以关闭窗口：App 常驻**菜单栏**，
-   菜单里有“连接/断开/打开主窗口/退出”。
+1. 打开 `V5VPN.app`：未登录时是一个简洁的账号/密码登录页；
+2. 首次使用点左下角 **设置**（带弹出动画）填写门户地址和端口——这两个字段只用于登录，
+   不放在主界面；账号/密码会保存在本地并在下次启动时自动回填；
+3. 输入账号、密码，点 **登录**：
+   - 网关要求二次认证时，客户端**自动发送短信**并弹出验证码窗口；
+   - 输入验证码，点 **确认并连接**，会直接建立隧道；首次连接会安装一次
+     **特权辅助工具**（需要一次管理员授权），之后连接不再需要输入电脑密码；
+4. 连接成功后进入**门户首页**：显示“快捷入口”资源卡片（官网、网络报销等），
+   点击即可用默认浏览器打开；右上角可打开设置或注销登录；
+5. **断开 VPN** 只断开隧道，保留门户会话——短时间内重新连接不需要短信；
+   **注销登录** 会清除会话，下次登录需要重新短信验证；会话过期时客户端会自动
+   回到登录页并提示重新登录；
+6. 关闭窗口不会断开隧道：App 常驻**菜单栏**（不占程序坞），
+   菜单里有“连接/断开/打开主窗口/退出”；退出 App 才会停止隧道；
+7. 登录页不显示日志；只有出错时才会弹出带日志详情的错误窗口。
 
 ### 6.2 命令行
 
@@ -359,7 +391,8 @@ sudo .build/debug/v5vpn up --daemon
 | `tunnelNames` | 资源/隧道名称 |
 | `xmlSHA256` | 原始 XML 摘要（便于排查配置变化） |
 
-密码只保存在**登录钥匙串**（service `com.v5vpn.portal`），不写入代码或配置文件。
+密码保存在 **`credentials.json`（0600，与 `profile.json` 同目录）**，不使用系统钥匙串，
+因此启动时不会弹出要求输入电脑密码的授权框，也不需要在每次连接时输入密码。
 
 ---
 
@@ -419,9 +452,10 @@ IKE 通知码（RFC 2408）与常见原因：
 - 只做 IPsec 全隧道；未实现厂商的 Web/TCP 资源代理（NC/WFP 应用级代理）。
 - 未实现 IKE/CHILD_SA rekey（生命周期约 17–19 小时）；断线会自动重连。
 - 未实现 ESP 反重放窗口（只校验 HMAC）。
-- 连接需要一次管理员授权；守护进程由 `launchctl submit` 托管，
-  重启电脑后不会自启。
-- 厂商协议是逆向得到的，不同网关版本可能存在差异。
+- 首次使用需要在「设置」里安装一次特权辅助工具（`/Library/PrivilegedHelperTools/`，
+  setuid root 的窄接口启动器）；之后连接不需要管理员密码。守护进程由
+  launchd 的系统域 LaunchDaemon 托管，重启电脑后不会自启。
+- 不同网关版本的协议细节可能存在差异。
 
 ---
 
@@ -429,7 +463,8 @@ IKE 通知码（RFC 2408）与常见原因：
 
 - 仓库**不包含**密码、PSK、会话 ID、真实网关地址或内网地址；示例均使用
   `vpn.example.com` / `10.0.0.0/8` 等占位值。
-- 密码保存在登录钥匙串；`profile.json` 含 PSK/VIP，权限 0600，不要提交。
+- 密码以明文保存在本机 `credentials.json`（0600），不使用钥匙串；
+  `profile.json` 含 PSK/VIP，权限同为 0600，不要提交或外发。
 - 门户默认不校验证书（与厂商客户端一致），存在中间人风险；
   对安全要求高时使用 `--strict-tls` 并配置可信 CA。
 - 日志会包含 VIP、网关、协商细节；对外分享前请先脱敏。
@@ -438,24 +473,13 @@ IKE 通知码（RFC 2408）与常见原因：
 
 ---
 
-## 12. 逆向与参考
-
-实现依据：
-
-- 厂商 Windows 客户端的静态分析（Ghidra）与公开协议标准；
-- strongSwan 的 IKEv1 实现（`keymat_v1.c`、`quick_mode.c`、`sa_payload.c`、
-  `proposal_substructure.c`、`transform_attribute.h`、`id_payload.c`、`iv_manager.c`）；
-- 真实网关上的 IKE/ESP 报文对照与逐字节比对。
-
-主要 RFC：
+## 12. 参考资料
 
 - RFC 2407（IPsec DOI）
 - RFC 2408（ISAKMP）
 - RFC 2409（IKEv1）
-- RFC 3947 / 3948（NAT-T）
 - RFC 2406（ESP）
-
----
+- RFC 3947 / RFC 3948（NAT-T）
 
 ## 13. 许可证
 
